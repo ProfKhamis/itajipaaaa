@@ -290,6 +290,7 @@
             <button class="tab-btn" data-target="tab-pattern-ou">Pattern Over/Under</button>
             <button class="tab-btn" data-target="tab-pattern-o1u8">Over 1 / Under 8</button>
             <button class="tab-btn" data-target="tab-rise-fall">Rise/Fall Signal</button>
+            <button class="tab-btn" data-target="tab-hl-pro">HL Pro</button>
             <button class="tab-btn" data-target="tab-bulk-rf">Bulk Rise/Fall</button>
             <button class="tab-btn" data-target="tab-hedging">Hedging Tool</button>
             <button class="tab-btn" data-target="tab-run-flip">Counter-Trend Runs</button>
@@ -952,6 +953,53 @@
             </div>
         </section>
 
+        <section class="card tab-content" id="tab-hl-pro">
+            <h3>HL Pro Tick Confirmation</h3>
+            <p style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 8px;">
+                Follows the supplied HL Pro rules on the currently selected market. A rising tick confirms Higher then Lower;
+                a falling tick confirms Lower then Higher. Each signal opens both contracts with the same stake, duration,
+                and positive barrier offset. Both Higher/Lower quotes are checked before buying; the pair is sent only if
+                Deriv accepts that barrier for both legs. Select the XML's 1HZ100V market in the main market selector.
+                Flat ticks clear both streaks.
+                The next signal is processed after the pair settles.
+            </p>
+
+            <div class="rf-read" id="hl-pro-status-panel">
+                <div class="rf-read-row"><span>Status</span><strong id="hl-pro-status" class="system-msg">OFFLINE - connect the stream</strong></div>
+                <div class="rf-read-row"><span>Market</span><strong id="hl-pro-market" class="system-msg">--</strong></div>
+                <div class="rf-read-row"><span>HL Pro signal</span><strong id="hl-pro-signal" class="system-msg">SCANNING</strong></div>
+                <div class="rf-read-row"><span>Up / down streak</span><strong id="hl-pro-streak" class="system-msg">0 / 0</strong></div>
+                <div class="rf-read-row"><span>Ticks analyzed</span><strong id="hl-pro-ticks" class="system-msg">0</strong></div>
+                <div class="rf-read-row"><span>Pairs completed</span><strong id="hl-pro-pairs" class="system-msg">0</strong></div>
+                <div class="rf-read-row"><span>Legs won / lost</span><strong id="hl-pro-legs" class="system-msg">0 / 0</strong></div>
+                <div class="rf-read-row rf-score-row"><span>Net P/L</span><strong id="hl-pro-net" class="system-msg">+$0.00</strong></div>
+            </div>
+
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="hl-pro-stake">Stake per contract ($):</label>
+                    <input type="number" id="hl-pro-stake" value="5" min="0.35" step="0.50">
+                </div>
+                <div class="form-group">
+                    <label for="hl-pro-duration">Duration (ticks):</label>
+                    <input type="number" id="hl-pro-duration" value="5" min="1" step="1">
+                </div>
+                <div class="form-group">
+                    <label for="hl-pro-barrier">Positive barrier offset:</label>
+                    <input type="number" id="hl-pro-barrier" value="1" min="0.1" step="0.1">
+                </div>
+                <div class="form-group">
+                    <label for="hl-pro-confirmation">Required direction ticks:</label>
+                    <input type="number" id="hl-pro-confirmation" value="1" min="1" max="100" step="1">
+                </div>
+            </div>
+            <p style="font-size: 0.76rem; color: var(--text-secondary);">
+                Defaults match the XML: $5 per contract, 5 ticks, +1 barrier, and 1-tick confirmation. Each pair uses two purchases
+                ($10 total at the default stake), and all buys remain subject to Risk Guard.
+            </p>
+            <button id="btn-toggle-auto-hl-pro" class="btn-primary" disabled>Start HL Pro</button>
+        </section>
+
         <!-- STRATEGY 9: Bulk Rise/Fall (Rise + Fall bought together, modelled on the Deriv Bot "Quick strategy") -->
         <section class="card tab-content" id="tab-bulk-rf">
             <h3>Bulk Rise/Fall</h3>
@@ -976,6 +1024,26 @@
                 <div class="rf-read-row"><span>Legs won / lost</span><strong id="brf-legs" class="system-msg">0 / 0</strong></div>
                 <div class="rf-read-row"><span>Net P/L</span><strong id="brf-net" class="system-msg">+$0.00 (avg +$0.00 / cycle)</strong></div>
                 <div class="rf-read-row rf-score-row"><span>Payout check</span><strong id="brf-quote" class="system-msg">Not checked yet</strong></div>
+            </div>
+
+            <div class="brf-trend-card">
+                <div class="brf-trend-head">
+                    <div>
+                        <strong>Live market trend</strong>
+                        <span id="brf-trend-market">Waiting for market</span>
+                    </div>
+                    <strong id="brf-trend-badge" class="brf-trend-badge">WAITING FOR TICKS</strong>
+                </div>
+                <div class="brf-trend-chart-wrap">
+                    <canvas id="brf-trend-chart" aria-label="Recent market prices with 5-tick and 20-tick moving averages"></canvas>
+                </div>
+                <div class="brf-trend-legend" aria-hidden="true">
+                    <span><i class="brf-legend-price"></i>Price</span>
+                    <span><i class="brf-legend-fast"></i>5-tick average</span>
+                    <span><i class="brf-legend-slow"></i>20-tick average</span>
+                </div>
+                <p id="brf-trend-suggestion" class="brf-trend-suggestion">Collecting live ticks; no trend suggestion yet.</p>
+                <p class="brf-trend-note">Suggestion uses short/long moving-average alignment and recent tick direction. It is informational only, does not place trades, and does not predict or guarantee the next move.</p>
             </div>
 
             <div class="form-row">

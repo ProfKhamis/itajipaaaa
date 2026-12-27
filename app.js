@@ -23,6 +23,8 @@ let isAutoTradingRF = false;
 let totalTradesExecutedRF = 0;
 let rfCooldown = false;
 let rfPriceHistory = []; // {price} objects, most recent last, reset whenever the symbol changes
+const hlProActiveContractIds = new Set();
+let isAutoTradingHLPro = false;
 const RF_MAX_POINTS = 120;
 const RF_FAST_PERIOD = 5;
 const RF_SLOW_PERIOD = 20;
@@ -369,6 +371,7 @@ function haltAllAutoModes() {
     if (isAutoTradingPOU) toggleAutoPOU(false);
     if (isAutoTradingPO18) toggleAutoPO18(false);
     if (isAutoTradingRF) toggleAutoRF(false);
+    if (isAutoTradingHLPro) hlProToggleAuto(false, "Risk Guard stopped auto-trading.");
     if (isAutoTradingBRF) toggleAutoBRF(false);
     if (isBulkOver2Armed) disarmBulkOver2();
     if (isAutoModeTN) toggleAutoTN(false);
@@ -689,12 +692,19 @@ btnResetBalance.addEventListener('click', async () => {
 // settlements still arrive.
 const WS_HEARTBEAT_MS = 5000;
 const WS_STALE_AFTER_MS = 20000;
-const WS_MAX_RECONNECTS = 10;
+const WS_OTP_TIMEOUT_MS = 20000;
+const WS_CONNECT_TIMEOUT_MS = 20000;
+const WS_RECONNECT_MAX_DELAY_MS = 30000;
+const WS_STABLE_CONNECTION_MS = 30000;
 let wsManualDisconnect = false;
 let wsIsReconnecting = false;
 let wsReconnectAttempts = 0;
 let wsReconnectTimer = null;
 let wsHeartbeatTimer = null;
+let wsConnectWatchdog = null;
+let wsConnectedAt = 0;
+let wsConnectAttempt = 0;
+let wsOtpPending = false;
 let lastSocketMsgAt = 0;
 const openContractIds = new Set();
 
@@ -738,6 +748,9 @@ function cancelReconnect() {
 // Called when the socket closed by itself or went silent. Keeps auto-modes alive and reconnects.
 function handleSocketDrop(reason) {
     stopHeartbeat();
+    if (wsConnectWatchdog) { clearTimeout(wsConnectWatchdog); wsConnectWatchdog = null; }
+    if (wsConnectedAt && Date.now() - wsConnectedAt >= WS_STABLE_CONNECTION_MS) wsReconnectAttempts = 0;
+    wsConnectedAt = 0;
     const dead = optionsWebSocket;
     if (dead) {
         dead.onopen = dead.onmessage = dead.onclose = dead.onerror = null; // a stale socket must never touch the new one
@@ -749,20 +762,19 @@ function handleSocketDrop(reason) {
 }
 
 function scheduleReconnect() {
-    if (wsReconnectTimer) return;
+    if (wsReconnectTimer || wsManualDisconnect) return;
     wsIsReconnecting = true;
-    if (wsReconnectAttempts >= WS_MAX_RECONNECTS) {
-        logToConsole(`[Stream] Could not reconnect after ${WS_MAX_RECONNECTS} attempts - stopping auto-modes.`, "error-msg");
-        cancelReconnect();
-        disconnectExistingStream();
-        return;
-    }
-    const delay = Math.min(1000 * Math.pow(2, wsReconnectAttempts), 15000);
+    const delay = Math.min(1000 * Math.pow(2, Math.min(wsReconnectAttempts, 5)), WS_RECONNECT_MAX_DELAY_MS);
     wsReconnectAttempts += 1;
+    setButtonLoading(btnToggleStream, false);
+    btnToggleStream.disabled = false;
     btnToggleStream.textContent = "Reconnecting... (click to cancel)";
-    logToConsole(`[Stream] Reconnect attempt ${wsReconnectAttempts}/${WS_MAX_RECONNECTS} in ${Math.round(delay / 1000)}s...`);
+    btnToggleStream.classList.remove('stream-active');
+    logToConsole(`[Stream] Reconnect attempt ${wsReconnectAttempts} in ${Math.round(delay / 1000)}s...`);
     wsReconnectTimer = setTimeout(async () => {
         wsReconnectTimer = null;
+        if (wsManualDisconnect) return;
+        if (optionsWebSocket && (optionsWebSocket.readyState === WebSocket.OPEN || optionsWebSocket.readyState === WebSocket.CONNECTING)) return;
         try {
             await connectStream();
         } catch (err) {
@@ -774,7 +786,13 @@ function scheduleReconnect() {
 
 // Coming back to a backgrounded tab: check the socket straight away instead of waiting for the next beat.
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkSocketHealth(); });
-window.addEventListener('online', () => { if (wsIsReconnecting && wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; wsReconnectAttempts = 0; scheduleReconnect(); } });
+window.addEventListener('online', () => {
+    if (!wsIsReconnecting || wsManualDisconnect || wsOtpPending) return;
+    if (optionsWebSocket && (optionsWebSocket.readyState === WebSocket.OPEN || optionsWebSocket.readyState === WebSocket.CONNECTING)) return;
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    wsReconnectAttempts = 0;
+    scheduleReconnect();
+});
 
 btnToggleStream.addEventListener('click', async () => {
     if (wsIsReconnecting) {
@@ -801,7 +819,8 @@ btnToggleStream.addEventListener('click', async () => {
     } catch (error) {
         logToConsole(`[Stream] Connection failed: ${error.message}`, "error-msg");
         setButtonLoading(btnToggleStream, false);
-        disconnectExistingStream();
+        btnToggleStream.disabled = false;
+        scheduleReconnect();
     }
 });
 
@@ -810,22 +829,52 @@ async function connectStream() {
     const token = tokenInput.value.trim();
     const appId = appIdInput.value.trim();
     const activeAccountId = dropdown.value;
+    const attempt = ++wsConnectAttempt;
 
-    const response = await fetch(`${BASE_URL}/trading/v1/options/accounts/${activeAccountId}/otp`, {
-        method: 'POST',
-        headers: { 'Deriv-App-ID': appId, 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' }
-    });
-    const result = JSON.parse(await response.text());
-    const wsUrl = result.data.url;
+    wsOtpPending = true;
+    let wsUrl;
+    const otpController = new AbortController();
+    const otpTimeout = setTimeout(() => otpController.abort(), WS_OTP_TIMEOUT_MS);
+    try {
+        const response = await fetch(`${BASE_URL}/trading/v1/options/accounts/${activeAccountId}/otp`, {
+            method: 'POST',
+            headers: { 'Deriv-App-ID': appId, 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+            signal: otpController.signal
+        });
+        const responseText = await response.text();
+        let result;
+        try {
+            result = JSON.parse(responseText);
+        } catch (error) {
+            throw new Error(`OTP request returned invalid JSON (HTTP ${response.status}).`);
+        }
+        const apiMessage = result && result.errors && result.errors[0] && result.errors[0].message;
+        if (!response.ok || !result || !result.data || !result.data.url) {
+            throw new Error(apiMessage || `OTP request failed (HTTP ${response.status}).`);
+        }
+        wsUrl = result.data.url;
+    } catch (error) {
+        if (otpController.signal.aborted) throw new Error('OTP request timed out.');
+        throw error;
+    } finally {
+        clearTimeout(otpTimeout);
+        if (attempt === wsConnectAttempt) wsOtpPending = false;
+    }
+    if (attempt !== wsConnectAttempt || wsManualDisconnect || activeAccountId !== dropdown.value) return;
 
     const ws = new WebSocket(wsUrl);
     rgWrapSocket(ws);          // Risk Guard sits in front of every buy
     optionsWebSocket = ws;
+    wsConnectWatchdog = setTimeout(() => {
+        if (ws === optionsWebSocket && ws.readyState === WebSocket.CONNECTING) handleSocketDrop('connection timed out');
+    }, WS_CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => {
+        if (ws !== optionsWebSocket || wsManualDisconnect) { try { ws.close(); } catch (err) {} return; }
+        if (wsConnectWatchdog) { clearTimeout(wsConnectWatchdog); wsConnectWatchdog = null; }
         const wasReconnect = wsIsReconnecting;
         wsIsReconnecting = false;
-        wsReconnectAttempts = 0;
+        wsConnectedAt = Date.now();
         logToConsole(wasReconnect ? "Reconnected! Live Stream Active again." : "Connected! Live Stream Active.", "success-msg");
         // Deriv's new API authenticates through the OTP in the URL - no "authorize" message must be sent after connecting.
         setButtonLoading(btnToggleStream, false);
@@ -835,7 +884,7 @@ async function connectStream() {
         marketPanel.style.display = 'flex';
 
         startHeartbeat();
-        if (!wasReconnect) updateTradeControlsState(true);
+        updateTradeControlsState(true);
         requestActiveSymbols(ws);
 
         // Trades that were running when the socket dropped: re-subscribe so their result still comes through.
@@ -846,7 +895,7 @@ async function connectStream() {
     };
 
     ws.onmessage = (event) => {
-    
+    if (ws !== optionsWebSocket) return;
     lastSocketMsgAt = Date.now();
     const incoming = JSON.parse(event.data);
     trackOpenContracts(incoming);
@@ -915,6 +964,9 @@ async function connectStream() {
         if (incoming.echo_req?.passthrough?.bulkRunId?.startsWith("MAGIC_")) {
             mrHandleBuyError(incoming);
         }
+        if (incoming.echo_req?.passthrough?.bulkRunId?.startsWith("HLPRO_")) {
+            hlProHandleBuyError(incoming);
+        }
         return;
     }
     if (incoming.msg_type === "topup_virtual") {
@@ -929,12 +981,12 @@ async function connectStream() {
         trackTickSubscription(incoming);
         handleIncomingTickPacket(incoming.tick);
     } else if (incoming.msg_type === "buy") {
-        // Deriv echoes the tag inside echo_req. Only the Pattern burst engines need it from there; every other
-        // engine keeps the exact original behaviour (so the Session/Challenge watcher still counts those per trade).
+        // Deriv echoes the tag inside echo_req. Pattern, Sentinel, Under Edge and HL Pro cycles use it when needed.
         const echoedTag = incoming.echo_req && incoming.echo_req.passthrough;
-        const isPatternTrade = !!(echoedTag && echoedTag.bulkRunId && /^(PATTERN_(OU|O1U8)|SENTINEL|UNDEREDGE)_/.test(echoedTag.bulkRunId));
-        // 3rd argument = what the Session/Challenge watcher sees: the ORIGINAL top-level tag only (none -> counted per trade, SOLO_).
-        handlePurchaseReceipt(incoming.buy, incoming.passthrough || (isPatternTrade ? echoedTag : undefined), incoming.passthrough);
+        const isTaggedTrade = !!(echoedTag && echoedTag.bulkRunId && /^(PATTERN_(OU|O1U8)|SENTINEL|UNDEREDGE|HLPRO)_/.test(echoedTag.bulkRunId));
+        // HL Pro also passes its echoed tag to the ledger so its two legs count as one Session/Challenge batch.
+        handlePurchaseReceipt(incoming.buy, incoming.passthrough || (isTaggedTrade ? echoedTag : undefined),
+            incoming.passthrough || (echoedTag && echoedTag.bulkRunId && echoedTag.bulkRunId.startsWith("HLPRO_") ? echoedTag : undefined));
     } else if (incoming.msg_type === "proposal_open_contract") {
         patternBurstEarlyUpdate(incoming.proposal_open_contract);
         sentinelEarlyUpdate(incoming.proposal_open_contract);
@@ -953,6 +1005,10 @@ async function connectStream() {
         if (ws !== optionsWebSocket) return; // an old socket closing must not kill the current one
         handleSocketDrop(`closed, code ${ev && ev.code}`);
     };
+ws.onerror = () => {
+    if (ws !== optionsWebSocket) return;
+    handleSocketDrop('socket error');
+};
 }
 
 
@@ -1249,6 +1305,8 @@ function handleIncomingTickPacket(tickData) {
 
     pkOnTick(Number(tickData.quote), Number(tickData.epoch), lastDigit);
     updateRiseFallSignal(Number(tickData.quote), Number(tickData.epoch));
+    brfTrendOnTick(Number(tickData.quote), tickSymbol || marketDropdown.value);
+    hlProOnTick(Number(tickData.quote), tickSymbol || marketDropdown.value);
     if (typeof brfCdTick === 'function') brfCdTick(Number(tickData.epoch));
     patternBurstOnTick(lastDigit, Number(tickData.epoch));
     sentinelOnTick(lastDigit);
@@ -2931,6 +2989,431 @@ function toggleAutoRF(state) {
 
 window.addEventListener('resize', () => { if (currentRfPrices().length >= 2) drawRfChart(); });
 
+// --- HL PRO: tick-direction confirmation followed by a Higher/Lower pair ---
+const HL_PRO_XML_SYMBOL = '1HZ100V';
+const hlProStakeInput = document.getElementById('hl-pro-stake');
+const hlProDurationInput = document.getElementById('hl-pro-duration');
+const hlProBarrierInput = document.getElementById('hl-pro-barrier');
+const hlProConfirmationInput = document.getElementById('hl-pro-confirmation');
+const btnToggleAutoHLPro = document.getElementById('btn-toggle-auto-hl-pro');
+const hlProStatusEl = document.getElementById('hl-pro-status');
+const hlProMarketEl = document.getElementById('hl-pro-market');
+const hlProSignalEl = document.getElementById('hl-pro-signal');
+const hlProStreakEl = document.getElementById('hl-pro-streak');
+const hlProTicksEl = document.getElementById('hl-pro-ticks');
+const hlProPairsEl = document.getElementById('hl-pro-pairs');
+const hlProLegsEl = document.getElementById('hl-pro-legs');
+const hlProNetEl = document.getElementById('hl-pro-net');
+let hlProCycle = null;
+let hlProWatchdog = null;
+let hlProCheckingBarrier = false;
+let hlProPreviousPrice = null;
+let hlProCurrentPrice = null;
+let hlProCurrentSymbol = null;
+let hlProUpStreak = 0;
+let hlProDownStreak = 0;
+let hlProTicksAnalyzed = 0;
+let hlProSignal = 'SCANNING';
+let hlProTokenSequence = 0;
+const hlProStats = { pairs: 0, won: 0, lost: 0, net: 0, pnlIncomplete: 0 };
+
+function hlProConfig() {
+    const stake = Number(hlProStakeInput.value);
+    const duration = Number(hlProDurationInput.value);
+    const barrier = Number(hlProBarrierInput.value);
+    const confirmation = Number(hlProConfirmationInput.value);
+    if (!Number.isFinite(stake) || stake <= 0) return { error: 'Enter a stake above 0.' };
+    if (!Number.isInteger(duration) || duration < 1) return { error: 'Duration must be a positive whole number of ticks.' };
+    if (!Number.isFinite(barrier) || barrier <= 0) return { error: 'Barrier offset must be greater than 0.' };
+    if (!Number.isInteger(confirmation) || confirmation < 1 || confirmation > 100) return { error: 'Required direction ticks must be a whole number from 1 to 100.' };
+    return { stake, duration, barrier, confirmation };
+}
+
+function hlProRender() {
+    const online = !!(optionsWebSocket && optionsWebSocket.readyState === WebSocket.OPEN);
+    if (hlProStatusEl) {
+        hlProStatusEl.textContent = !online ? 'OFFLINE - connect the stream'
+            : hlProCycle ? `PAIR SETTLING - ${hlProCycle.openIds.size} open contract(s)`
+                : hlProCheckingBarrier ? `CHECKING BARRIER - ${marketDropdown.value || 'select a market'}`
+                    : isAutoTradingHLPro ? `RUNNING - ${marketDropdown.value || 'select a market'}`
+                        : `READY - ${marketDropdown.value || 'select a market'}`;
+        hlProStatusEl.className = isAutoTradingHLPro ? 'success-msg' : 'system-msg';
+        if (hlProCycle) hlProStatusEl.className = 'warning-msg';
+    }
+    if (hlProMarketEl) hlProMarketEl.textContent = marketDropdown.value || '--';
+    if (hlProSignalEl) {
+        hlProSignalEl.textContent = hlProSignal;
+        hlProSignalEl.className = hlProSignal.includes('HIGHER') ? 'success-msg'
+            : hlProSignal.includes('LOWER') || hlProSignal.includes('FALLING') ? 'error-msg'
+                : 'system-msg';
+    }
+    if (hlProStreakEl) hlProStreakEl.textContent = `${hlProUpStreak} / ${hlProDownStreak}`;
+    if (hlProTicksEl) hlProTicksEl.textContent = String(hlProTicksAnalyzed);
+    if (hlProPairsEl) hlProPairsEl.textContent = String(hlProStats.pairs);
+    if (hlProLegsEl) hlProLegsEl.textContent = `${hlProStats.won} / ${hlProStats.lost}`;
+    if (hlProNetEl) {
+        const sign = hlProStats.net >= 0 ? '+' : '';
+        hlProNetEl.textContent = `${sign}${hlProStats.net.toFixed(2)} ${currencyText.textContent || 'USD'}${hlProStats.pnlIncomplete ? ' (incomplete)' : ''}`;
+        hlProNetEl.className = hlProStats.pnlIncomplete ? 'warning-msg'
+            : hlProStats.net > 0 ? 'success-msg' : hlProStats.net < 0 ? 'error-msg' : 'system-msg';
+    }
+}
+
+function hlProResetSignal() {
+    hlProPreviousPrice = null;
+    hlProCurrentPrice = null;
+    hlProUpStreak = 0;
+    hlProDownStreak = 0;
+    hlProTicksAnalyzed = 0;
+    hlProSignal = 'SCANNING';
+    hlProRender();
+}
+
+function hlProOnTick(price, symbol) {
+    if (!Number.isFinite(price)) return;
+    if (hlProCurrentSymbol && symbol && hlProCurrentSymbol !== symbol) {
+        if (isAutoTradingHLPro) hlProToggleAuto(false, 'market changed.');
+        hlProResetSignal();
+    }
+    if (symbol) hlProCurrentSymbol = symbol;
+    hlProCurrentPrice = price;
+    hlProTicksAnalyzed += 1;
+
+    if (hlProPreviousPrice === null) {
+        hlProPreviousPrice = price;
+        hlProSignal = 'COLLECTING TICKS';
+        hlProRender();
+        return;
+    }
+
+    const previous = hlProPreviousPrice;
+    hlProPreviousPrice = price;
+    const config = hlProConfig();
+    if (price > previous) {
+        hlProUpStreak += 1;
+        hlProDownStreak = 0;
+        hlProSignal = hlProUpStreak >= config.confirmation ? 'HIGHER CONFIRMED' : 'RISING - CONFIRMING';
+    } else if (price < previous) {
+        hlProDownStreak += 1;
+        hlProUpStreak = 0;
+        hlProSignal = hlProDownStreak >= config.confirmation ? 'LOWER CONFIRMED' : 'FALLING - CONFIRMING';
+    } else {
+        hlProUpStreak = 0;
+        hlProDownStreak = 0;
+        hlProSignal = 'FLAT - WAIT';
+    }
+
+    hlProRender();
+    if (isAutoTradingHLPro && !hlProCycle && !config.error
+        && (hlProSignal === 'HIGHER CONFIRMED' || hlProSignal === 'LOWER CONFIRMED')) {
+        hlProFirePair(hlProSignal === 'HIGHER CONFIRMED' ? 'RISING' : 'FALLING', config);
+    }
+}
+
+async function hlProQuote(contractType, symbol, config) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const symKey = hgProposalStyle === 0 ? 'underlying_symbol' : 'symbol';
+        const response = await hgProposal({
+            proposal: 1,
+            amount: config.stake,
+            basis: 'stake',
+            contract_type: contractType,
+            currency: currencyText.textContent || 'USD',
+            duration: config.duration,
+            duration_unit: 't',
+            barrier: `+${config.barrier}`,
+            [symKey]: symbol
+        });
+        if (response.proposal) return response;
+        if (attempt === 0 && response.error && /symbol|underlying|additional|unrecogni|schema/i.test(response.error.message || '')) {
+            hgProposalStyle = 1 - hgProposalStyle;
+            continue;
+        }
+        return response;
+    }
+}
+
+async function hlProFirePair(direction, config) {
+    if (hlProCycle || hlProCheckingBarrier) return false;
+    if (isTradingLocked()) {
+        logToConsole(tradingLockMessage(), 'error-msg');
+        hlProToggleAuto(false, 'trading is locked.');
+        return false;
+    }
+    if (!optionsWebSocket || optionsWebSocket.readyState !== WebSocket.OPEN) {
+        logToConsole('[HL Pro] Connect the live stream before starting.', 'error-msg');
+        hlProToggleAuto(false, 'stream is disconnected.');
+        return false;
+    }
+    const symbol = marketDropdown.value;
+    if (!symbol) {
+        logToConsole('[HL Pro] Select a market before starting.', 'error-msg');
+        hlProToggleAuto(false, 'no market is selected.');
+        return false;
+    }
+    if (symbol !== HL_PRO_XML_SYMBOL) {
+        logToConsole(`[HL Pro] The supplied XML is configured for ${HL_PRO_XML_SYMBOL}. Select that market before trading.`, 'error-msg');
+        hlProToggleAuto(false, 'the XML market is not selected.');
+        return false;
+    }
+    if (!config || config.error) {
+        logToConsole(`[HL Pro] ${config && config.error ? config.error : 'Settings are invalid.'}`, 'error-msg');
+        hlProToggleAuto(false, 'settings are invalid.');
+        return false;
+    }
+
+    const contractTypes = direction === 'RISING' ? ['CALLE', 'PUTE'] : ['PUTE', 'CALLE'];
+    const contractLabels = contractTypes.map(type => type === 'CALLE' ? 'Higher' : 'Lower');
+    hlProCheckingBarrier = true;
+    hlProRender();
+    let quotes;
+    try {
+        quotes = await Promise.all(contractTypes.map(type => hlProQuote(type, symbol, config)));
+    } catch (error) {
+        logToConsole(`[HL Pro] Could not verify barrier +${config.barrier} on ${symbol}: ${error.message}`, 'error-msg');
+        hlProToggleAuto(false, 'the barrier could not be verified.');
+        return false;
+    }
+    try {
+        if (!isAutoTradingHLPro || marketDropdown.value !== symbol
+            || !optionsWebSocket || optionsWebSocket.readyState !== WebSocket.OPEN) return false;
+        if (isTradingLocked()) {
+            logToConsole(tradingLockMessage(), 'error-msg');
+            hlProToggleAuto(false, 'trading is locked.');
+            return false;
+        }
+        const rejectedIndex = quotes.findIndex(response => !response || !response.proposal);
+        if (rejectedIndex !== -1) {
+            const response = quotes[rejectedIndex];
+            const reason = response && response.error && response.error.message ? response.error.message : 'no proposal returned';
+            logToConsole(`[HL Pro] Deriv rejected the XML barrier +${config.barrier} for ${contractLabels[rejectedIndex]} on ${symbol}: ${reason}. No contracts were sent.`, 'error-msg');
+            hlProToggleAuto(false, 'Deriv rejected the configured barrier.');
+            return false;
+        }
+
+        const token = `HLPRO_${Date.now()}_${++hlProTokenSequence}`;
+        const cycle = hlProCycle = {
+            token, symbol, direction, stake: config.stake, duration: config.duration, barrier: config.barrier,
+            pendingBuys: 0, opened: 0, errors: 0, net: 0, pnlIncomplete: false, openIds: new Set(), sendingComplete: false
+        };
+        challengeBatchExpectedCounts[token] = contractTypes.length;
+        batchSyncExpected[token] = contractTypes.length;
+
+        for (const contractType of contractTypes) {
+            cycle.pendingBuys += 1;
+            try {
+                optionsWebSocket.send(JSON.stringify({
+                    buy: 1,
+                    price: config.stake,
+                    subscribe: 1,
+                    parameters: {
+                        amount: config.stake,
+                        basis: 'stake',
+                        contract_type: contractType,
+                        currency: currencyText.textContent || 'USD',
+                        duration: config.duration,
+                        duration_unit: 't',
+                        underlying_symbol: symbol,
+                        barrier: `+${config.barrier}`
+                    },
+                    passthrough: { bulkRunId: token }
+                }));
+            } catch (error) {
+                hlProRecordBuyError(token, `could not send ${contractType}: ${error.message}`);
+            }
+        }
+        cycle.sendingComplete = true;
+        logToConsole(`[HL Pro] ${direction} signal: submitted ${contractLabels.join(' then ')} at $${config.stake.toFixed(2)} each, ${config.duration} ticks, +${config.barrier} barrier on ${symbol}.`, 'success-msg');
+        hlProArmWatchdog(cycle);
+        hlProMaybeFinishCycle();
+        return true;
+    } finally {
+        hlProCheckingBarrier = false;
+        hlProRender();
+    }
+}
+
+function hlProOnReceipt(contractId, token) {
+    const cycle = hlProCycle;
+    if (!cycle || cycle.token !== token) return;
+    cycle.pendingBuys = Math.max(0, cycle.pendingBuys - 1);
+    cycle.opened += 1;
+    cycle.openIds.add(contractId);
+    hlProActiveContractIds.add(contractId);
+    hlProMaybeFinishCycle();
+    hlProRender();
+}
+
+function hlProRecordBuyError(token, message) {
+    if (challengeBatchExpectedCounts[token] !== undefined) {
+        challengeBatchExpectedCounts[token] -= 1;
+        if (challengeBatchExpectedCounts[token] <= 0) delete challengeBatchExpectedCounts[token];
+    }
+    if (batchSyncExpected[token] !== undefined) {
+        batchSyncExpected[token] -= 1;
+        if (batchSyncExpected[token] <= 0) delete batchSyncExpected[token];
+    }
+    const cycle = hlProCycle;
+    if (cycle && cycle.token === token) {
+        cycle.pendingBuys = Math.max(0, cycle.pendingBuys - 1);
+        cycle.errors += 1;
+        if (isAutoTradingHLPro) hlProToggleAuto(false, 'a contract was rejected.');
+    }
+    logToConsole(`[HL Pro] A contract could not be opened: ${message}`, 'error-msg');
+    hlProMaybeFinishCycle();
+    hlProRender();
+}
+
+function hlProHandleBuyError(incoming) {
+    const token = incoming.echo_req && incoming.echo_req.passthrough && incoming.echo_req.passthrough.bulkRunId;
+    if (token) hlProRecordBuyError(token, incoming.error && incoming.error.message ? incoming.error.message : 'unknown buy error');
+}
+
+function hlProOnSettled(contract) {
+    if (!hlProActiveContractIds.has(contract.contract_id)) return;
+    hlProActiveContractIds.delete(contract.contract_id);
+    const cycle = hlProCycle;
+    const profit = Number(contract.profit);
+    const hasProfit = Number.isFinite(profit);
+    const value = hasProfit ? profit : 0;
+    if (hasProfit) hlProStats.net += value;
+    else {
+        hlProStats.pnlIncomplete += 1;
+        if (cycle) cycle.pnlIncomplete = true;
+        logToConsole(`[HL Pro] Contract ${contract.contract_id} settled without a valid profit amount; P/L totals are incomplete.`, 'error-msg');
+    }
+    if (contract.status === 'won') hlProStats.won += 1;
+    else hlProStats.lost += 1;
+    if (cycle && cycle.openIds.has(contract.contract_id)) {
+        cycle.openIds.delete(contract.contract_id);
+        if (hasProfit) cycle.net += value;
+        logToConsole(hasProfit
+            ? `[HL Pro] ${contract.status === 'won' ? 'Won' : 'Lost'} leg settled: ${value >= 0 ? '+' : ''}${value.toFixed(2)}.`
+            : `[HL Pro] ${contract.status === 'won' ? 'Won' : 'Lost'} leg settled; profit was unavailable.`,
+        hasProfit ? (value >= 0 ? 'success-msg' : 'error-msg') : 'error-msg');
+    }
+    hlProMaybeFinishCycle();
+    hlProRender();
+}
+
+function hlProMaybeFinishCycle() {
+    const cycle = hlProCycle;
+    if (!cycle || !cycle.sendingComplete || cycle.pendingBuys > 0 || cycle.openIds.size > 0) return;
+    clearTimeout(hlProWatchdog);
+    hlProWatchdog = null;
+    hlProCycle = null;
+    if (cycle.opened === 2 && cycle.errors === 0) {
+        hlProStats.pairs += 1;
+        if (cycle.pnlIncomplete) logToConsole('[HL Pro] Pair settled, but at least one leg did not report profit; pair P/L is incomplete.', 'error-msg');
+        else logToConsole(`[HL Pro] Pair settled: net ${cycle.net >= 0 ? '+' : ''}${cycle.net.toFixed(2)}.`, cycle.net >= 0 ? 'success-msg' : 'error-msg');
+    } else {
+        logToConsole(`[HL Pro] Pair ended with ${cycle.opened} contract(s) opened and ${cycle.errors} rejected. Auto-mode remains stopped.`, 'warning-msg');
+    }
+    hlProUpStreak = 0;
+    hlProDownStreak = 0;
+    hlProPreviousPrice = hlProCurrentPrice;
+    hlProSignal = isAutoTradingHLPro ? 'SCANNING' : 'STOPPED';
+    hlProRender();
+}
+
+function hlProArmWatchdog(cycle) {
+    clearTimeout(hlProWatchdog);
+    const timeout = Math.max(30000, cycle.duration * 3000 + 20000);
+    hlProWatchdog = setTimeout(() => {
+        if (hlProCycle !== cycle) return;
+        if (isAutoTradingHLPro) hlProToggleAuto(false, 'the pair did not settle on time.');
+        if (optionsWebSocket && optionsWebSocket.readyState === WebSocket.OPEN) {
+            try {
+                cycle.openIds.forEach(id => optionsWebSocket.send(JSON.stringify({ proposal_open_contract: 1, contract_id: id, subscribe: 1 })));
+            } catch (error) {
+                logToConsole(`[HL Pro] Could not request a contract status update: ${error.message}`, 'error-msg');
+            }
+        }
+        logToConsole(`[HL Pro] Still waiting for ${cycle.openIds.size} settlement(s) and ${cycle.pendingBuys} buy response(s). Auto-mode stopped; no new pair will be sent until this cycle resolves.`, 'error-msg');
+        hlProRender();
+    }, timeout);
+}
+
+function hlProToggleAuto(state, reason) {
+    if (state && isTradingLocked()) {
+        logToConsole(tradingLockMessage(), 'error-msg');
+        return;
+    }
+    if (state && hlProCheckingBarrier) {
+        logToConsole('[HL Pro] Wait for the current barrier check to finish before restarting.', 'warning-msg');
+        return;
+    }
+    if (state && (!optionsWebSocket || optionsWebSocket.readyState !== WebSocket.OPEN)) {
+        logToConsole('[HL Pro] Connect the live stream before starting.', 'error-msg');
+        return;
+    }
+    if (state && !marketDropdown.value) {
+        logToConsole('[HL Pro] Select a market before starting.', 'error-msg');
+        return;
+    }
+    if (state && marketDropdown.value !== HL_PRO_XML_SYMBOL) {
+        logToConsole(`[HL Pro] The supplied XML is configured for ${HL_PRO_XML_SYMBOL}. Select that market before starting.`, 'error-msg');
+        return;
+    }
+    if (state && hlProCycle) {
+        logToConsole('[HL Pro] The previous pair is still unresolved; wait for its results before restarting.', 'warning-msg');
+        return;
+    }
+    if (state) {
+        const config = hlProConfig();
+        if (config.error) {
+            logToConsole(`[HL Pro] ${config.error}`, 'error-msg');
+            return;
+        }
+    }
+    const wasRunning = isAutoTradingHLPro;
+    isAutoTradingHLPro = state;
+    if (btnToggleAutoHLPro) {
+        btnToggleAutoHLPro.textContent = state ? 'Stop HL Pro' : 'Start HL Pro';
+        btnToggleAutoHLPro.classList.toggle('stream-active', state);
+    }
+    [hlProStakeInput, hlProDurationInput, hlProBarrierInput, hlProConfirmationInput].forEach(input => {
+        if (input) input.disabled = state;
+    });
+    if (state) {
+        const config = hlProConfig();
+        hlProUpStreak = 0;
+        hlProDownStreak = 0;
+        hlProTicksAnalyzed = 0;
+        hlProPreviousPrice = hlProCurrentPrice;
+        hlProSignal = hlProPreviousPrice === null ? 'COLLECTING TICKS' : 'SCANNING';
+        logToConsole(`[HL Pro] Started on ${marketDropdown.value}: waiting for ${config.confirmation} consecutive ${config.confirmation === 1 ? 'direction tick' : 'direction ticks'}, then submitting a Higher/Lower pair.`, 'success-msg');
+    } else if (wasRunning) {
+        logToConsole(`[HL Pro] Auto-mode stopped${reason ? ` - ${reason}` : ''}.${hlProCycle ? ' The open pair will continue to settle.' : ''}`, 'system-msg');
+    }
+    hlProRender();
+}
+
+function hlProSetReady(isReady) {
+    if (btnToggleAutoHLPro) btnToggleAutoHLPro.disabled = !isReady;
+    if (!isReady) {
+        if (isAutoTradingHLPro) hlProToggleAuto(false, 'stream disconnected.');
+        if (hlProCycle) {
+            clearTimeout(hlProWatchdog);
+            hlProCycle.openIds.forEach(id => hlProActiveContractIds.delete(id));
+            delete challengeBatchExpectedCounts[hlProCycle.token];
+            delete batchSyncExpected[hlProCycle.token];
+            delete batchSyncEntries[hlProCycle.token];
+            logToConsole('[HL Pro] Stream disconnected during a pair. Pair tracking was cleared; check open positions before restarting.', 'error-msg');
+            hlProCycle = null;
+        }
+    }
+    hlProRender();
+}
+
+if (btnToggleAutoHLPro) btnToggleAutoHLPro.addEventListener('click', () => hlProToggleAuto(!isAutoTradingHLPro));
+marketDropdown.addEventListener('change', () => {
+    if (isAutoTradingHLPro) hlProToggleAuto(false, 'market changed.');
+    hlProCurrentSymbol = marketDropdown.value || null;
+    hlProResetSignal();
+});
+hlProRender();
+
 // ---  LEDGER DOM DATA  ---
 function handlePurchaseReceipt(buyReceipt, passthrough, ledgerPassthrough) {
     if (!buyReceipt || !buyReceipt.contract_id) return;
@@ -2977,6 +3460,8 @@ function handlePurchaseReceipt(buyReceipt, passthrough, ledgerPassthrough) {
         mrOnReceipt(buyReceipt.contract_id, passthrough.bulkRunId);
     }
     const isBulkRfRow = !!(passthrough && passthrough.bulkRunId && passthrough.bulkRunId.startsWith("BULK_RF_"));
+    const isHlProRow = !!(passthrough && passthrough.bulkRunId && passthrough.bulkRunId.startsWith("HLPRO_"));
+    if (isHlProRow) hlProOnReceipt(buyReceipt.contract_id, passthrough.bulkRunId);
     if (isBulkRfRow) {
         brfOnReceipt(buyReceipt.contract_id, passthrough.bulkRunId, buyReceipt.shortcode);
     }
@@ -2987,10 +3472,11 @@ function handlePurchaseReceipt(buyReceipt, passthrough, ledgerPassthrough) {
 
     if (emptyRow) emptyRow.remove();
 
-    const isOver = buyReceipt.shortcode.includes("DIGITOVER") || buyReceipt.shortcode.includes("RUNHIGH")
-        || (isBulkRfRow && /^CALL/.test(buyReceipt.shortcode));
-    const isUnder = buyReceipt.shortcode.includes("DIGITUNDER") || buyReceipt.shortcode.includes("RUNLOW")
-        || (isBulkRfRow && /^PUT/.test(buyReceipt.shortcode));
+    const shortcode = String(buyReceipt.shortcode || '');
+    const isOver = shortcode.includes("DIGITOVER") || shortcode.includes("RUNHIGH")
+        || ((isBulkRfRow || isHlProRow) && /^CALL/.test(shortcode));
+    const isUnder = shortcode.includes("DIGITUNDER") || shortcode.includes("RUNLOW")
+        || ((isBulkRfRow || isHlProRow) && /^PUT/.test(shortcode));
     const directionArrow = isOver 
         ? `<span style="color: var(--accent-green); font-weight: bold; font-size: 1.1rem;">↗</span>` 
         : isUnder
@@ -3157,6 +3643,7 @@ function handleContractUpdate(contract) {
             rfActiveContractIds.delete(contract.contract_id);
             rfCooldown = false;
         }
+        if (hlProActiveContractIds.has(contract.contract_id)) hlProOnSettled(contract);
         if (bulkRfActiveContractIds.has(contract.contract_id)) {
             brfOnSettled(contract);
         }
@@ -3762,12 +4249,19 @@ function updateTradeControlsState(isActive) {
     if (btnToggleAutoBeast) btnToggleAutoBeast.disabled = !isReady;
     if (btnQuoteBeast) btnQuoteBeast.disabled = !isReady;
     if (!isReady) { toggleAutoFlip(false); toggleAutoBeast(false); flipOpen = false; beastOpen = false; flipRender(); beastRender(); }
+    hlProSetReady(isReady);
     mrSetReady(isReady);
     if (!isReady) { toggleAutoBRF(false); brfAbortCycle(); }
     if (!isReady) { toggleAutoEO(false); toggleAutoOU(false); toggleAutoPOU(false); toggleAutoPO18(false); toggleAutoRF(false); toggleAutoOUD(false); toggleAutoHG(false); if (isBulkOver2Armed) disarmBulkOver2(); }
 }
 
 function disconnectExistingStream() {
+    wsManualDisconnect = true;
+    wsConnectAttempt += 1;
+    wsOtpPending = false;
+    wsConnectedAt = 0;
+    wsReconnectAttempts = 0;
+    if (wsConnectWatchdog) { clearTimeout(wsConnectWatchdog); wsConnectWatchdog = null; }
     if (symbolsRetryTimer) { clearTimeout(symbolsRetryTimer); symbolsRetryTimer = null; }
     stopHeartbeat();
     cancelReconnect();
@@ -7120,6 +7614,11 @@ const brfCycleEl = document.getElementById('brf-cycle');
 const brfLegsEl = document.getElementById('brf-legs');
 const brfNetEl = document.getElementById('brf-net');
 const brfQuoteEl = document.getElementById('brf-quote');
+const brfTrendCanvas = document.getElementById('brf-trend-chart');
+const brfTrendCtx = brfTrendCanvas ? brfTrendCanvas.getContext('2d') : null;
+const brfTrendMarketEl = document.getElementById('brf-trend-market');
+const brfTrendBadgeEl = document.getElementById('brf-trend-badge');
+const brfTrendSuggestionEl = document.getElementById('brf-trend-suggestion');
 
 const BRF_INPUTS_LOCKED_WHILE_RUNNING = [
     sideSelectBRF, tradeStakeBRF, tradeDurationBRF, maxTradesBRFInput, maxCyclesBRFInput, gapTicksBRFInput,
@@ -7130,6 +7629,9 @@ const BRF_INPUTS_LOCKED_WHILE_RUNNING = [
 const bulkRfActiveContractIds = new Set();   // every open Bulk Rise/Fall contract
 const bulkRfIdToken = new Map();             // contract id -> the cycle (bulkRunId) it belongs to
 const brfLimits = {};                        // symbol -> { minTicks, maxTicks, rows } read from Deriv (contracts_for)
+const BRF_TREND_MAX_TICKS = 60;
+const BRF_TREND_FAST_PERIOD = 5;
+const BRF_TREND_SLOW_PERIOD = 20;
 let isAutoTradingBRF = false;
 let brfCycleOpen = false;       // a cycle has been fired and has not fully settled yet
 let brfRunToken = null;         // bulkRunId of the cycle in flight
@@ -7148,9 +7650,142 @@ let brfWatchdog = null;
 let brfStopReason = '';
 let brfLastDurationNote = '';
 let brfStats = { cycles: 0, cyclesUp: 0, legsWon: 0, legsLost: 0, net: 0 };
+let brfTrendSymbol = null;
+let brfTrendPrices = [];
 
 const brfMoney = (v) => `${v < 0 ? '-' : '+'}$${Math.abs(v).toFixed(2)}`;
 const brfWsOpen = () => !!(optionsWebSocket && optionsWebSocket.readyState === WebSocket.OPEN);
+
+function brfTrendSnapshot() {
+    if (brfTrendPrices.length < BRF_TREND_SLOW_PERIOD) {
+        return { direction: 'waiting', badge: 'WAITING FOR TICKS' };
+    }
+    const fast = sma(brfTrendPrices, BRF_TREND_FAST_PERIOD);
+    const slow = sma(brfTrendPrices, BRF_TREND_SLOW_PERIOD);
+    const recentMove = brfTrendPrices[brfTrendPrices.length - 1] - brfTrendPrices[brfTrendPrices.length - 6];
+    const windowRange = Math.max(...brfTrendPrices.slice(-BRF_TREND_SLOW_PERIOD))
+        - Math.min(...brfTrendPrices.slice(-BRF_TREND_SLOW_PERIOD));
+    const deadband = windowRange * 0.02;
+    if (fast - slow > deadband && recentMove > 0) return { direction: 'up', badge: 'UPWARD TREND' };
+    if (slow - fast > deadband && recentMove < 0) return { direction: 'down', badge: 'DOWNWARD TREND' };
+    return { direction: 'neutral', badge: 'NO CLEAR TREND' };
+}
+
+function brfUpdateTrendReadout() {
+    const trend = brfTrendSnapshot();
+    if (brfTrendMarketEl) {
+        brfTrendMarketEl.textContent = `${brfTrendSymbol || marketDropdown.value || 'Waiting for market'} - ${brfTrendPrices.length} recent ticks`;
+    }
+    if (brfTrendBadgeEl) {
+        brfTrendBadgeEl.textContent = trend.badge;
+        brfTrendBadgeEl.className = `brf-trend-badge${trend.direction === 'up' ? ' is-up' : trend.direction === 'down' ? ' is-down' : ''}`;
+    }
+    if (brfTrendSuggestionEl) {
+        if (trend.direction === 'waiting') {
+            brfTrendSuggestionEl.textContent = `Collecting ticks (${brfTrendPrices.length}/${BRF_TREND_SLOW_PERIOD}); no trend suggestion yet.`;
+        } else if (trend.direction === 'up') {
+            brfTrendSuggestionEl.textContent = `Short-term upward trend - Rise bias. Current pair mode: ${brfPairLabel()}; this suggestion does not change it.`;
+        } else if (trend.direction === 'down') {
+            brfTrendSuggestionEl.textContent = `Short-term downward trend - Fall bias. Current pair mode: ${brfPairLabel()}; this suggestion does not change it.`;
+        } else {
+            brfTrendSuggestionEl.textContent = `No clear short-term direction. Current pair mode: ${brfPairLabel()}; consider waiting for a clearer move.`;
+        }
+    }
+}
+
+function brfTrendOnTick(price, symbol) {
+    if (!Number.isFinite(price)) return;
+    const tickSymbol = symbol || marketDropdown.value || null;
+    if (tickSymbol !== brfTrendSymbol) {
+        brfTrendSymbol = tickSymbol;
+        brfTrendPrices = [];
+    }
+    brfTrendPrices.push(price);
+    if (brfTrendPrices.length > BRF_TREND_MAX_TICKS) brfTrendPrices.shift();
+    brfUpdateTrendReadout();
+    if (activeTabId === 'tab-bulk-rf') brfDrawTrendChart();
+}
+
+function brfResetTrend() {
+    brfTrendSymbol = marketDropdown.value || null;
+    brfTrendPrices = [];
+    brfUpdateTrendReadout();
+    brfDrawTrendChart();
+}
+
+function brfDrawTrendChart() {
+    if (!brfTrendCtx || !brfTrendCanvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const width = brfTrendCanvas.clientWidth || 320;
+    const height = brfTrendCanvas.clientHeight || 210;
+    if (brfTrendCanvas.width !== width * dpr || brfTrendCanvas.height !== height * dpr) {
+        brfTrendCanvas.width = width * dpr;
+        brfTrendCanvas.height = height * dpr;
+    }
+    const ctx = brfTrendCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const pad = { top: 12, right: 74, bottom: 10, left: 8 };
+    const plotWidth = width - pad.left - pad.right;
+    const plotHeight = height - pad.top - pad.bottom;
+    const prices = brfTrendPrices;
+    const css = getComputedStyle(document.documentElement);
+    const gridColor = css.getPropertyValue('--border-color').trim() || 'rgba(255,255,255,0.12)';
+    const priceColor = css.getPropertyValue('--accent-blue').trim() || '#4d8dff';
+
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 3; i++) {
+        const y = pad.top + (plotHeight / 3) * i;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(pad.left + plotWidth, y);
+        ctx.stroke();
+    }
+    if (prices.length < 2 || plotWidth <= 0 || plotHeight <= 0) {
+        ctx.fillStyle = css.getPropertyValue('--text-secondary').trim() || '#9aa4b2';
+        ctx.fillText('Waiting for live ticks...', pad.left + 6, pad.top + 18);
+        return;
+    }
+
+    let min = Math.min(...prices);
+    let max = Math.max(...prices);
+    const margin = (max - min) * 0.08 || Math.max(Math.abs(max) * 0.0001, 0.000001);
+    min -= margin;
+    max += margin;
+    const range = max - min;
+    const xFor = i => pad.left + (i / (prices.length - 1)) * plotWidth;
+    const yFor = value => pad.top + plotHeight - ((value - min) / range) * plotHeight;
+    for (let i = 0; i <= 3; i++) {
+        const value = max - (range / 3) * i;
+        ctx.fillStyle = css.getPropertyValue('--text-secondary').trim() || '#9aa4b2';
+        ctx.fillText(rfFmt(value), pad.left + plotWidth + 5, pad.top + (plotHeight / 3) * i + 3);
+    }
+
+    const drawSeries = (values, color, lineWidth) => {
+        ctx.beginPath();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth;
+        let started = false;
+        values.forEach((value, i) => {
+            if (value === null) return;
+            if (!started) { ctx.moveTo(xFor(i), yFor(value)); started = true; }
+            else ctx.lineTo(xFor(i), yFor(value));
+        });
+        ctx.stroke();
+    };
+    const trend = brfTrendSnapshot();
+    const trendColor = trend.direction === 'up'
+        ? css.getPropertyValue('--accent-green').trim() || '#1fd8a4'
+        : trend.direction === 'down' ? css.getPropertyValue('--accent-red').trim() || '#f2455f' : priceColor;
+    drawSeries(prices, trendColor, 2);
+    drawSeries(prices.map((_, i) => i + 1 >= BRF_TREND_FAST_PERIOD
+        ? sma(prices.slice(0, i + 1), BRF_TREND_FAST_PERIOD) : null), '#4d8dff', 1.5);
+    drawSeries(prices.map((_, i) => i + 1 >= BRF_TREND_SLOW_PERIOD
+        ? sma(prices.slice(0, i + 1), BRF_TREND_SLOW_PERIOD) : null), 'rgba(255,255,255,0.55)', 1.5);
+}
 
 function brfIsStepIndex() {
     const value = marketDropdown.value || '';
@@ -7344,6 +7979,8 @@ function brfRender() {
     const avg = brfStats.cycles ? brfStats.net / brfStats.cycles : 0;
     brfNetEl.textContent = `${brfMoney(brfStats.net)} (avg ${brfMoney(avg)} / cycle, ${brfStats.cyclesUp} of ${brfStats.cycles} cycles in profit)`;
     brfNetEl.className = brfStats.net > 0 ? 'success-msg' : brfStats.net < 0 ? 'error-msg' : 'system-msg';
+    brfUpdateTrendReadout();
+    brfDrawTrendChart();
 }
 
 // --- firing a cycle ---
@@ -7602,6 +8239,7 @@ function brfAbortCycle() {
     brfPendingBuys = 0;
     bulkRfActiveContractIds.clear();
     bulkRfIdToken.clear();
+    brfResetTrend();
     brfRender();
 }
 
@@ -7682,9 +8320,17 @@ if (btnResetBRF) btnResetBRF.addEventListener('click', brfResetStats);
 });
 if (tradeDurationBRF) tradeDurationBRF.addEventListener('change', () => { if (brfWsOpen()) brfDuration(); });
 marketDropdown.addEventListener('change', () => {
+    brfResetTrend();
     brfRender();
     if (brfWsOpen() && marketDropdown.value) brfLoadLimits(marketDropdown.value);
 });
+document.querySelectorAll('.tab-btn[data-target="tab-bulk-rf"]').forEach(button => {
+    button.addEventListener('click', () => {
+        brfUpdateTrendReadout();
+        brfDrawTrendChart();
+    });
+});
+window.addEventListener('resize', brfDrawTrendChart);
 brfRender();
 // Keep the status cards fresh (market loaded, session lock, stream state) while this tab is open.
 setInterval(() => { if (activeTabId === 'tab-bulk-rf') brfRender(); }, 1000);
